@@ -1,0 +1,10 @@
+/target/
+/dist/
+**/*.bin
+**/*.hex
+**/*.elf
+**/*.csv
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

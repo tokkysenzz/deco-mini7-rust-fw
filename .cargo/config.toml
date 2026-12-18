@@ -1,0 +1,13 @@
+[build]
+target = "mipsel-unknown-none"
+
+[unstable]
+build-std = ["core"]
+build-std-features = ["compiler-builtins-mem"]
+
+[target.mipsel-unknown-none]
+linker = "rust-lld"
+rustflags = [
+    "-C", "link-arg=-Tlink.x",
+    "-C", "relocation-model=static",
+]
