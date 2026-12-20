@@ -1,4 +1,5 @@
-//! Calibration lookup tables and physical threshold constants for Deco Mini 7 v01 Rev C EMR scanning.
+//! Calibration lookup tables and physical threshold constants for Deco Mini 7 EMR scanning.
+//! Extracted directly from verified stock `backup_mini7/ic901-code.bin` constants and LUTs.
 
 /// Coarse frequency sweep indices into `hw_tables::PWM_OC1RS_SET0` / `PWM_PR2_SET0` (`0..=31`).
 /// Ordered center-outward around nominal ~512.8 kHz hover resonance (`fi = 17`), spacing <= 3 bins

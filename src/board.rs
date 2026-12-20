@@ -67,7 +67,7 @@ pub fn hw_safe_init() {
     TIMER4.con().set(0x8000);
 }
 
-/// Blocking microsecond delay using Timer4 (`PR4 = 59_999` -> exact 60_000-tick / 1.000 ms rollover @ 60 MHz).
+/// Blocking microsecond delay using Timer4 (PR4 = 59_999 -> 1.000 ms rollover @ 60 MHz).
 pub fn delay_us_t4(mut us: u32) {
     while us > 0 {
         let step = us.min(500);

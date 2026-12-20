@@ -87,6 +87,9 @@ struct EpBuffers {
     ep3_out: [[u8; 64]; 2],
     ep3_in: [[u8; 64]; 2],
 }
+// EP3 uses aligned word copies before handing ownership to the SIE.
+const _: () = assert!(core::mem::offset_of!(EpBuffers, ep3_in) % 4 == 0);
+const _: () = assert!(core::mem::offset_of!(EpBuffers, ep3_out) % 4 == 0);
 
 static EP_BUFS: SyncCell<EpBuffers> = SyncCell::new(EpBuffers {
     ep0_out: [[0; 64]; 2],
@@ -99,6 +102,8 @@ static EP_BUFS: SyncCell<EpBuffers> = SyncCell::new(EpBuffers {
 struct UsbState {
     configured: u8,
     vendor_mode: u8,
+    trace_mode: u8,
+    trace_start: u32,
     pending_addr: u8,
     has_pending_addr: bool,
     ep0_out_data_stage: bool,
@@ -121,6 +126,8 @@ struct UsbState {
 static USB_STATE: SyncCell<UsbState> = SyncCell::new(UsbState {
     configured: 0,
     vendor_mode: 0,
+    trace_mode: 0,
+    trace_start: 0,
     pending_addr: 0,
     has_pending_addr: false,
     ep0_out_data_stage: false,
@@ -234,6 +241,8 @@ pub fn init() {
         let st = &mut *USB_STATE.get();
         st.configured = 0;
         st.vendor_mode = 0;
+        st.trace_mode = 0;
+        st.trace_start = 0;
         st.has_pending_addr = false;
         st.pending_addr = 0;
         st.ep0_out_data_stage = false;
@@ -338,6 +347,8 @@ fn on_usb_reset() {
         let st = &mut *USB_STATE.get();
         st.configured = 0;
         st.vendor_mode = 0;
+        st.trace_mode = 0;
+        st.trace_start = 0;
         st.has_pending_addr = false;
         st.pending_addr = 0;
         st.ep0_out_data_stage = false;
@@ -349,6 +360,9 @@ fn on_usb_reset() {
         st.out_ppbi = [0; 4];
         st.in_ppbi = [0; 4];
         st.pending_b1_ack = None;
+        st.sof_pending = false;
+        st.sof_count = 0;
+        st.sof_tmr5 = 0;
 
         U1CON.set_bits(0x02); // Reset all hardware PPBI flip-flops to 0 (EVEN)
         U1CON.clr_bits(0x22); // Clear PKTDIS + PPBRST
@@ -509,6 +523,8 @@ fn handle_setup(rx_ppbi: usize) {
                 let cfg = (w_val & 0xFF) as u8;
                 if cfg == 0 {
                     st.configured = 0;
+                    st.pending_b1_ack = None;
+                    st.trace_mode = 0;
                     u1ep(1).write(0);
                     u1ep(2).write(0);
                     u1ep(3).write(0);
@@ -637,14 +653,28 @@ fn handle_ep3_out(rx_ppbi: usize) {
     let copy_len = len.min(12);
     unsafe {
         let p = (*EP_BUFS.get()).ep3_out[rx_ppbi].as_ptr();
-        for (i, slot) in pkt.iter_mut().enumerate().take(copy_len) {
-            *slot = read_volatile(p.add(i));
+        if copy_len == 12 {
+            let words = p.cast::<u32>();
+            pkt[0..4].copy_from_slice(&read_volatile(words).to_ne_bytes());
+            pkt[4..8].copy_from_slice(&read_volatile(words.add(1)).to_ne_bytes());
+            pkt[8..12].copy_from_slice(&read_volatile(words.add(2)).to_ne_bytes());
+        } else {
+            for (i, slot) in pkt.iter_mut().enumerate().take(copy_len) {
+                *slot = read_volatile(p.add(i));
+            }
         }
 
         let st = &mut *USB_STATE.get();
         st.ep3_out_dts = !st.ep3_out_dts;
         let next_dts = st.ep3_out_dts;
         arm_ep3_out(next_dts);
+
+        let st = &mut *USB_STATE.get();
+        if let Some(mode) = crate::trace::request(&pkt, len) {
+            st.trace_mode = mode;
+            st.trace_start = st.sof_count;
+            return;
+        }
 
         if copy_len >= 3 && pkt[0] == 0x02 {
             match pkt[1] {
@@ -724,6 +754,12 @@ fn drain_trn() {
 /// Polls PIC32MX USB OTG events. Returns `true` if a 1.000 ms USB SOF tick is currently latched.
 pub fn poll() -> bool {
     let ir = unsafe { reg_read(U1IR) };
+    if ir == 0 && unsafe { (*USB_STATE.get()).pending_b1_ack.is_none() } {
+        return sof_pending();
+    }
+    // Measure the guard from the first observation of SOF, not after
+    // servicing a concurrent endpoint transaction or a control request.
+    let sof_at = if ir & USB_IR_SOF != 0 { TIMER5.tmr().read() } else { 0 };
 
     if (ir & USB_IR_URST) != 0 {
         on_usb_reset();
@@ -767,33 +803,39 @@ pub fn poll() -> bool {
         unsafe {
             reg_write(U1IR, USB_IR_SOF);
             let st = &mut *USB_STATE.get();
-            st.sof_tmr5 = TIMER5.tmr().read();
+            st.sof_tmr5 = if ir & USB_IR_SOF != 0 { sof_at } else { TIMER5.tmr().read() };
             st.sof_pending = true;
             st.sof_count = st.sof_count.wrapping_add(1);
-        }
-    }
-
-    // Service pending EP03 -> EP83 vendor handshake reply as soon as EP83 IN is idle.
-    // Keep the mutable borrow strictly scoped before calling `send_ep3_in` (no overlapping `&mut`).
-    let pending_ack = unsafe {
-        let st = &mut *USB_STATE.get();
-        if let Some(ack_val) = st.pending_b1_ack {
-            let slot = st.in_ppbi[3] as usize;
-            if (bd_read_stat(3, true, slot) & BD_UOWN) == 0 {
-                st.pending_b1_ack = None;
-                Some(ack_val)
-            } else {
-                None
+            if st.trace_mode != 0 && st.sof_count.wrapping_sub(st.trace_start) >= crate::trace::TIMEOUT_SOF {
+                st.trace_mode = 0;
             }
-        } else {
-            None
         }
-    };
-    if let Some(ack_val) = pending_ack {
-        let pkt = [0x02, 0xB1, ack_val, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let _ = send_ep3_in(&pkt);
     }
 
+    // A transfer can complete during the readiness check. Keep an unsent
+    // acknowledgement pending and never hold &mut UsbState across drain_trn.
+    let ack = unsafe { (*USB_STATE.get()).pending_b1_ack };
+    if let Some(val) = ack {
+        let pkt = [0x02, 0xB1, val, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        if send_ep3_in(&pkt) {
+            unsafe {
+                let st = &mut *USB_STATE.get();
+                if st.pending_b1_ack == Some(val) {
+                    st.pending_b1_ack = None;
+                }
+            }
+        }
+    }
+    unsafe { (*USB_STATE.get()).sof_pending }
+}
+
+#[inline(always)]
+pub fn trace_mode() -> u8 {
+    unsafe { (*USB_STATE.get()).trace_mode }
+}
+
+#[inline(always)]
+pub fn sof_pending() -> bool {
     unsafe { (*USB_STATE.get()).sof_pending }
 }
 
@@ -833,8 +875,7 @@ pub fn last_sof_tmr5() -> u32 {
 pub fn send_ep3_in(report: &[u8; 12]) -> bool {
     drain_trn();
     unsafe {
-        let st = &mut *USB_STATE.get();
-        if st.configured == 0 {
+        if (*USB_STATE.get()).configured == 0 {
             return false;
         }
         // Guarantee BOTH EVEN and ODD EP83 IN BDT slots are idle and no TRN completed mid-check
@@ -848,12 +889,19 @@ pub fn send_ep3_in(report: &[u8; 12]) -> bool {
                 return false;
             }
         }
+        let st = &mut *USB_STATE.get();
+        if st.configured == 0 {
+            return false;
+        }
         let odd = st.in_ppbi[3] as usize;
 
-        let dst = (*EP_BUFS.get()).ep3_in[odd].as_mut_ptr();
-        for (i, &b) in report.iter().enumerate() {
-            write_volatile(dst.add(i), b);
-        }
+        // Each buffer has 64-byte stride in an align(4) EpBuffers. The
+        // caller's source array is allowed to be only byte-aligned.
+        let dst = (*EP_BUFS.get()).ep3_in[odd].as_mut_ptr().cast::<u32>();
+        let [a,b,c,d,e,f,g,h,i,j,k,l] = *report;
+        write_volatile(dst, u32::from_ne_bytes([a,b,c,d]));
+        write_volatile(dst.add(1), u32::from_ne_bytes([e,f,g,h]));
+        write_volatile(dst.add(2), u32::from_ne_bytes([i,j,k,l]));
 
         let dts = st.ep3_in_dts;
         st.ep3_in_dts = !dts;

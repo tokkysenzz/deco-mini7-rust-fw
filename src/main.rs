@@ -1,10 +1,10 @@
 //! Open-source #![no_std] Rust firmware for XP-Pen Deco Mini 7 (PIC32MX230F128H).
-//! Stage 2: Full USB HID enumeration + live EMR analog pen scanning, pressure, buttons, tilt & keys.
+//! v37: XY hover tracking and tablet keys for OpenTabletDriver. No pen switches or pressure.
 
 #![no_std]
 #![no_main]
 
-use mini7_fw::board::hw_safe_init;
+use mini7_fw::board::{delay_us_t4, hw_safe_init};
 use mini7_fw::regs::{PORTB, TIMER5};
 use mini7_fw::scan::{PenFrame, Scanner};
 use mini7_fw::usb;
@@ -104,6 +104,22 @@ pub extern "C" fn rust_main() -> ! {
     TIMER5.pr().write(60_000 - 1);
     TIMER5.con().write(0x8000);
 
+    // A held K1+K8 at plug-in selects USB-only recovery. Stay accessible to
+    // the ordinary DFU request even if ADC or carrier initialization hangs.
+    // The keys themselves never trigger a flash write.
+    delay_us_t4(100);
+    if mini7_fw::scan::read_express_keys_raw() == 0x81 {
+        delay_us_t4(20_000);
+        if mini7_fw::scan::read_express_keys_raw() == 0x81 {
+            mini7_fw::regs::PORTF.lat().set(0x0008);
+            usb::init();
+            PORTB.lat().set(0x0004);
+            loop {
+                usb::poll();
+            }
+        }
+    }
+
     let mut scanner = Scanner::init();
     usb::init();
 
@@ -112,6 +128,7 @@ pub extern "C" fn rust_main() -> ! {
     let mut event_queue = EventQueue::new();
     let mut pending_pen: Option<[u8; 12]> = None;
     let mut pen_active = false;
+    let mut was_configured = false;
 
     loop {
         usb::poll();
@@ -134,16 +151,29 @@ pub extern "C" fn rust_main() -> ! {
         last_tmr5 = now_tmr5;
 
         if !usb::is_configured() {
+            if was_configured {
+                scanner.usb_disconnected();
+                was_configured = false;
+            }
             event_queue = EventQueue::new();
             pending_pen = None;
             pen_active = false;
-            scanner.reset_for_usb_reset();
             continue;
         }
 
-        // Flush critical discrete events first, then any buffered latest pen frame.
+        was_configured = true;
+
+        // A pending leave must get the first free IN slot. Coarse acquisition
+        // polls the SIE but can spend several ms away from this event queue.
         event_queue.flush();
-        if event_queue.is_empty() {
+        if !pen_active && !event_queue.is_empty() {
+            continue;
+        }
+        // An IN token frees a busy endpoint. Never let a cached coordinate
+        // trail the producer by a complete frame after a key or a host stall.
+        if usb::sof_pending() {
+            pending_pen = None;
+        } else if event_queue.is_empty() {
             if let Some(pkt) = pending_pen {
                 if usb::send_ep3_in(&pkt) {
                     pending_pen = None;
@@ -156,42 +186,17 @@ pub extern "C" fn rust_main() -> ! {
             event_queue.send_or_push(build_keys_report(key_mask));
         }
 
-        // When actively tracking on a real USB host, lock to the 1.000 ms SOF edge and wait past
-        // the post-SOF periodic USB EP81..EP83 bus burst (`10/15/20 us` for prime-enabled bins
-        // `fi = 14..=19`, `35 us` for non-prime bins `< 14` or `>= 20`).
-        if pen_active && usb::sof_count() > 0 {
-            let sof_guard_ticks: u32 = scanner.sof_guard_ticks();
-            let mut guard_ms = 0u32;
-            let mut prev_t5 = TIMER5.tmr().read();
-            while !usb::take_sof_tick() {
-                usb::poll();
-                event_queue.flush();
-                if event_queue.is_empty() {
-                    if let Some(pkt) = pending_pen {
-                        if usb::send_ep3_in(&pkt) {
-                            pending_pen = None;
-                        }
-                    }
-                }
-                let cur_t5 = TIMER5.tmr().read();
-                if cur_t5 < prev_t5 {
-                    ms_ticks = ms_ticks.wrapping_add(1);
-                    if (ms_ticks % 100) == 0 {
-                        PORTB.lat().inv(0x0004);
-                    }
-                    guard_ms += 1;
-                    if guard_ms >= 2 {
-                        break;
-                    }
-                }
-                prev_t5 = cur_t5;
-            }
-            if guard_ms < 2 && sof_guard_ticks > 0 {
-                let sof_t5 = usb::last_sof_tmr5();
-                loop {
-                    usb::poll();
+        // While tracking, align the next scan to the host's SOF. Guard length
+        // depends on the active carrier bin and prime burst (see Scanner).
+        let frame = scanner.scan_frame(|sof_guard_ticks| {
+            let mut quiet_start = None;
+            if pen_active && usb::sof_count() > 0 {
+                let mut guard_ms = 0u32;
+                let mut prev_t5 = TIMER5.tmr().read();
+                while !usb::take_sof_tick() {
+                    let have_tick = usb::poll();
                     event_queue.flush();
-                    if event_queue.is_empty() {
+                    if event_queue.is_empty() && !have_tick {
                         if let Some(pkt) = pending_pen {
                             if usb::send_ep3_in(&pkt) {
                                 pending_pen = None;
@@ -204,34 +209,72 @@ pub extern "C" fn rust_main() -> ! {
                         if (ms_ticks % 100) == 0 {
                             PORTB.lat().inv(0x0004);
                         }
+                        guard_ms += 1;
+                        if guard_ms >= 2 {
+                            break;
+                        }
                     }
                     prev_t5 = cur_t5;
-                    let elapsed = if cur_t5 >= sof_t5 {
-                        cur_t5 - sof_t5
-                    } else {
-                        60_000 - sof_t5 + cur_t5
-                    };
-                    if elapsed >= sof_guard_ticks {
-                        break;
+                }
+                pending_pen = None;
+                if guard_ms < 2 && sof_guard_ticks <= 900 {
+                    // In the two slowest primed bins, use the guard for pure
+                    // setup work. The scanner checks Timer5 before the first TX.
+                    quiet_start = Some(usb::last_sof_tmr5());
+                } else if guard_ms < 2 && sof_guard_ticks > 0 {
+                    let sof_t5 = usb::last_sof_tmr5();
+                    loop {
+                        let cur_t5 = TIMER5.tmr().read();
+                        if cur_t5 < prev_t5 {
+                            ms_ticks = ms_ticks.wrapping_add(1);
+                            if (ms_ticks % 100) == 0 {
+                                PORTB.lat().inv(0x0004);
+                            }
+                        }
+                        prev_t5 = cur_t5;
+                        let elapsed = if cur_t5 >= sof_t5 {
+                            cur_t5 - sof_t5
+                        } else {
+                            60_000 - sof_t5 + cur_t5
+                        };
+                        if elapsed >= sof_guard_ticks {
+                            break;
+                        }
+                        // The SOF poll already drained transactions. Don't spend
+                        // another full poll in the final 5 us of the quiet guard.
+                        if sof_guard_ticks - elapsed > 300 {
+                            usb::poll();
+                            event_queue.flush();
+                        }
                     }
                 }
+                last_tmr5 = TIMER5.tmr().read();
+            } else {
+                let _ = usb::take_sof_tick();
             }
-            last_tmr5 = TIMER5.tmr().read();
-        } else {
-            let _ = usb::take_sof_tick();
-        }
 
-        // Execute one coil scan frame (polls `usb::poll()` right after the measured bursts).
-        if let Some(frame) = scanner.scan_frame() {
+            quiet_start
+        });
+        // A reset may have occurred while waiting for the next SOF.
+        if !usb::is_configured() {
+            continue;
+        }
+        // The fine scan services USB after the last measured burst.
+        if let Some(frame) = frame {
             let _ = scanner.take_out_of_range_event(true);
+            if !pen_active {
+                // Acquisition starts at an arbitrary phase. Start the next
+                // scan at a new SOF, not an edge seen halfway through this one.
+                let _ = usb::take_sof_tick();
+            }
             pen_active = true;
             let report = build_pen_report(frame);
             event_queue.flush();
-            if event_queue.is_empty() && pending_pen.is_none() && usb::send_ep3_in(&report) {
-                // Sent immediately.
+            pending_pen = if event_queue.is_empty() && usb::send_ep3_in(&report) {
+                None
             } else {
-                pending_pen = Some(report);
-            }
+                Some(report)
+            };
         } else if scanner.take_out_of_range_event(false) {
             pen_active = false;
             pending_pen = None;

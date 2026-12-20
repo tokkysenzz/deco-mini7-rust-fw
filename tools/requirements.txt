@@ -1,0 +1,6 @@
+# Versions used for validation on Windows x64, CPython 3.11.9
+pyelftools==0.32
+unicorn==2.1.4
+numpy==2.4.6
+# Required only for tools/game_proxy.py and tools/micro_bench.py
+scipy==1.17.1

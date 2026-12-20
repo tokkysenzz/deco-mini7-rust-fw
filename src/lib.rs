@@ -3,7 +3,11 @@
 
 pub mod arch;
 pub mod board;
+mod calibration;
+mod fine;
 pub mod hw_tables;
+pub mod motion;
+pub mod trace;
 pub mod regs;
 pub mod scan;
 pub mod scan_tables;

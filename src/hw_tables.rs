@@ -148,10 +148,10 @@ pub static STR_04_FW_VER: [u8; 34] = [
     b'U', 0, b'0', 0, b'6', 0, b'0', 0, b'5', 0, b'L', 0, b'_', 0, b'A', 0,
 ];
 
+// Preserve the model string and identify the installed application via string 5.
 pub static STR_05_RELEASE: [u8; 38] = [
     0x26, 0x03,
-    b'2', 0, b'1', 0, b'-', 0, b'0', 0, b'8', 0, b'-', 0, b'1', 0, b'7', 0, b'_', 0,
-    b'R', 0, b'e', 0, b'l', 0, b'e', 0, b'a', 0, b's', 0, b'e', 0, b'0', 0, b'1', 0,
+    b'2', 0, b'6', 0, b'-', 0, b'1', 0, b'2', 0, b'-', 0, b'1', 0, b'9', 0, b'_', 0, b'm', 0, b'i', 0, b'n', 0, b'i', 0, b'7', 0, b'-', 0, b'v', 0, b'3', 0, b'7', 0,
 ];
 
 pub static STR_62: [u8; 32] = [

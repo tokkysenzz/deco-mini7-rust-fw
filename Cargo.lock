@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "mini7-fw"
-version = "0.2.8"
+version = "0.1.0"

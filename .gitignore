@@ -8,3 +8,8 @@ __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+/pen_logs/
+*.m7raw
+*.meta.json
+*.osu.json
+*.osu.html

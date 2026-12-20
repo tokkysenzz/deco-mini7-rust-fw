@@ -1,6 +1,6 @@
 //! Analog EMR pen scanner, AFE/coil driver, coherent multi-burst AFC, ring-down AGC, and ExpressKeys for Deco Mini 7.
 //!
-//! Architecture matches Deco Mini 7 v01 Rev C (`PIC32MX230F128H`) EMR physics:
+//! Architecture matches authentic stock Deco Mini 7 physics (`backup_mini7/ic901-code.bin`):
 //! - Free-running phase-coherent Timer2 carrier (`TMR2` is NEVER reset after boot, matching stock
 //!   `0x9D0078F4`/`0x9D007BF0`), eliminating destructive phase braking of the high-Q stylus LC tank.
 //! - Fixed dual-axis `TX = (center_x, center_y)` across 10 centered-triplet measured bursts
@@ -20,37 +20,34 @@
 //!   `1..3 cyc/insn` and off-resonance stylus drift.
 //! - Clean `9 -> 11 us` per-axis ring-down delay AGC + unified TX cycle fallback servoing peak ADC
 //!   into linear mid-rail `[340..760]` with uncapped boot self-leak subtraction (`MAX_SELF_LEAK = 320`).
-//! - Dual-axis coherent resonance lock (`±2` fine polish) on acquisition + one-shot working-hover
-//!   descend polish + event-driven weak/press retrack, keeping active tracking 100% free of periodic `PR2`
-//!   perturbations.
+//! - Dual-axis resonance sweep and fine search before acquisition. While
+//!   tracking, only persistent weak measurements or a pressure-shifted
+//!   resonance can request a new sweep. No strong-signal re-polish.
 //! - 1-based coil indexing (`1..=33` X, `1..=21` Y) aligned to stock `X_LIN_LUT` / `Y_LIN_LUT` and
 //!   DC-invariant adaptive `s5 -> s4` interpolation (100% `s5` at `N.00`, 50/50 stock blend at `N.25`,
 //!   100% `s4` at `N.50` — eliminating `s5`'s 3x center-noise pole at `N.50` with exact continuity even
 //!   under steep pen tilt).
 
 use crate::board::delay_us_t4;
+use crate::fine::{FINE_WINDOW, Peak, centered_5_coils, compensate, interpolate, update_tx_center};
 use crate::hw_tables::{
-    MAX_X, MAX_Y, PWM_OC1RS_SET0, PWM_PR2_SET0, X_COILS, X_COILS_DISABLED, X_COIL_COUNT,
-    Y_COILS, Y_COILS_DISABLED, Y_COIL_COUNT,
+    MAX_X, MAX_Y, PWM_OC1RS_SET0, PWM_PR2_SET0, X_COIL_COUNT, X_COILS, X_COILS_DISABLED,
+    Y_COIL_COUNT, Y_COILS, Y_COILS_DISABLED,
 };
+use crate::motion::CoordFilter;
 use crate::regs::{
-    reg_read, reg_write, AD1CHS, AD1CON1, AD1CON2, AD1CON3, AD1CSSL, ADC1BUF0, CM3CON, CVRCON,
-    IFS0, OC1, PORTB, PORTC, PORTD, PORTE, PORTF, PORTG, RPB5R, TIMER2, TIMER4,
+    AD1CHS, AD1CON1, AD1CON2, AD1CON3, AD1CSSL, ADC1BUF0, CM3CON, CVRCON, IFS0, OC1, PORTB, PORTC,
+    PORTD, PORTE, PORTF, PORTG, RPB5R, TIMER2, TIMER4, reg_read, reg_write,
 };
 use crate::scan_tables::{
-    COARSE_FREQ_INDICES, COIL_PITCH, DEFAULT_COARSE_SLOT, DEFAULT_FREQ_IDX, PEN_DETECT_DELTA,
-    SETTLE1_BASE_US, SETTLE2_US, XLUT_MAX_CLAMP, XLUT_MIN, XLUT_OUT_CLAMP, XLUT_STEP,
-    XY_TX_CYCLES, XY_TX_CYCLES_MIN, X_LIN_LUT, X_ORIGIN_OFFSET, YLUT_MAX_CLAMP, YLUT_MIN,
-    YLUT_OUT_CLAMP, YLUT_STEP, Y_LIN_LUT, Y_ORIGIN_OFFSET,
+    COARSE_FREQ_INDICES, DEFAULT_COARSE_SLOT, DEFAULT_FREQ_IDX, PEN_DETECT_DELTA, SETTLE1_BASE_US,
+    SETTLE2_US, X_ORIGIN_OFFSET, XY_TX_CYCLES, XY_TX_CYCLES_MIN, Y_ORIGIN_OFFSET,
 };
 use crate::usb;
 
 const T2IF_MASK: u32 = 1 << 9;
 const ADC_SAMP_MASK: u32 = 1 << 1;
 const ADC_DONE_MASK: u32 = 1 << 0;
-
-/// Number of fine-scan RX slots per axis (`5x5` window centered around last peak coil).
-const FINE_WINDOW: usize = 5;
 
 /// Direct manual ADC reads per burst (`7` reads at `1.20 * T_carrier` for `fi < 28`, `1.60 * T_carrier`
 /// for `fi >= 28`, weighted `[1, 2, 3, 3, 3, 2, 1] / 3` = `[1,1,1,1,1] * [1,1,1]`, crushing
@@ -137,14 +134,14 @@ const COARSE_ENTRY_DELTA: u32 = 35;
 /// Signal floor below which multi-coil (`> 1` coil/ms) peak jumps are rejected as lift-off wing collapse.
 const WEAK_JUMP_GUARD_SIG: u32 = 80;
 
-/// Max unpredicted single-frame raw acceleration (`counts/ms^2`) tolerated on dying fringe (`sig < 72`)
-/// right before physical lift-off (`115 cnt/ms^2` ~ `58 g`, preserving fast high-hover flicks while
-/// suppressing final-15ms lift-off wing collapse).
-const WEAK_STEP_GUARD_SIG: u32 = 72;
-const WEAK_STEP_GUARD_ACCEL: i32 = 115;
+/// Suppress implausible steps in the last weak part of an exit. Strong scans
+/// are never speed limited. Signal is a weighted ADC sum, not a pressure value.
+const WEAK_STEP_GUARD_SIG: u32 = 160;
+const WEAK_STEP_GUARD_ACCEL: i32 = 72;
 
 /// Consecutive weak frames required before running a coherent frequency re-track sweep.
-const WEAK_SIGNAL_HITS: u8 = 3;
+// Give a lift time to finish before spending several ms on an AFC sweep.
+const WEAK_SIGNAL_HITS: u8 = 12;
 
 /// Consecutive low-signal frames required before dropping lock and emitting out-of-range (`0xC0`).
 const OOR_DROP_HITS: u8 = 3;
@@ -152,12 +149,9 @@ const OOR_DROP_HITS: u8 = 3;
 /// Consecutive frames below half-peak after a pressure-driven frequency shift before snapping back to hover resonance.
 const HOVER_RECOVER_HITS: u8 = 16;
 
-/// Working-hover signal thresholds for one-shot `±2` resonance re-polish after descending from high entry
-/// (`z ~ 14 mm`) into settled PCB-loaded working hover (`z ~ 2..6 mm`).
-const HOVER_POLISH_SIG: u32 = 580;
-const HOVER_POLISH_HITS: u8 = 12;
-const HOVER_REARM_SIG: u32 = 200;
-const HOVER_REARM_HITS: u8 = 12;
+/// Allow a weak first lock to strengthen for up to eight fine scans.
+/// A previously acquired pen can stay in range below this entry threshold.
+const ENTRY_WAIT_SCANS: u8 = 8;
 
 /// Minimum frames between coherent frequency re-track fallback sweeps.
 const RETRACK_COOLDOWN_FRAMES: u8 = 64;
@@ -335,6 +329,7 @@ fn wait_t2_edge() {
 }
 
 /// Precomputed per-frame TX/pacing/ADC register values shared across all 10 bursts of `scan_xy_uniform`.
+#[derive(Clone, Copy)]
 struct BurstCfg {
     tx_xb: u32,
     tx_yb: u32,
@@ -480,7 +475,14 @@ fn tx_sample_fast(
             unsafe {
                 // 8 nops + sw: >= 150 ns @ 1 cyc/insn (exceeds PIC32MX230 132 ns min t_SAMP), ~400 ns @ 3 cyc/insn.
                 core::arch::asm!(
-                    "nop", "nop", "nop", "nop", "nop", "nop", "nop", "nop",
+                    "nop",
+                    "nop",
+                    "nop",
+                    "nop",
+                    "nop",
+                    "nop",
+                    "nop",
+                    "nop",
                     options(nomem, nostack)
                 );
             }
@@ -528,7 +530,14 @@ fn tx_sample_fast(
             AD1CON1.set(ADC_SAMP_MASK);
             unsafe {
                 core::arch::asm!(
-                    "nop", "nop", "nop", "nop", "nop", "nop", "nop", "nop",
+                    "nop",
+                    "nop",
+                    "nop",
+                    "nop",
+                    "nop",
+                    "nop",
+                    "nop",
+                    "nop",
                     options(nomem, nostack)
                 );
             }
@@ -711,9 +720,19 @@ fn measure_self_leak<const N: usize>(is_x: bool, passive: &[u16; N]) -> u16 {
         let tx_c = anchors[a];
         let rx_far = tx_c + 2;
         let (tx_x, tx_y, rx0, rx2) = if is_x {
-            (tx_c, X_CALIB_ORTHO_TX, RxMode::XOnly(tx_c), RxMode::XOnly(rx_far))
+            (
+                tx_c,
+                X_CALIB_ORTHO_TX,
+                RxMode::XOnly(tx_c),
+                RxMode::XOnly(rx_far),
+            )
         } else {
-            (Y_CALIB_ORTHO_TX, tx_c, RxMode::YOnly(tx_c), RxMode::YOnly(rx_far))
+            (
+                Y_CALIB_ORTHO_TX,
+                tx_c,
+                RxMode::YOnly(tx_c),
+                RxMode::YOnly(rx_far),
+            )
         };
         let mut d0_sum = 0u32;
         let mut d2_sum = 0u32;
@@ -759,327 +778,6 @@ fn measure_self_leak<const N: usize>(is_x: bool, passive: &[u16; N]) -> u16 {
     min1.min(MAX_SELF_LEAK) as u16
 }
 
-/// Build centered 5-coil window `[start .. start + 5)` clamped within `[1 ..= max_coil]`.
-#[inline]
-fn centered_5_coils(center: usize, max_coil: usize) -> [usize; FINE_WINDOW] {
-    let start = if center <= 3 {
-        1
-    } else if center + 2 >= max_coil {
-        max_coil - (FINE_WINDOW - 1)
-    } else {
-        center - 2
-    };
-    [start, start + 1, start + 2, start + 3, start + 4]
-}
-
-/// Stock DC-invariant `(s4 + s5) / 2` interpolation (`0x9D00E2E0` X, `0x9D00E54C` Y) on 1-based coils
-/// (`1..=33` X, `1..=21` Y), evaluated strictly at the true peak so both `s4` and `s5` are algebraically
-/// continuous across `N.50` even on tilted/asymmetric bells and invariant to uniform DC offset.
-fn interp_coil_pos(
-    coils: &[usize; FINE_WINDOW],
-    vals: &[u32; FINE_WINDOW],
-    min_peak: u32,
-) -> Option<(usize, u32)> {
-    let mut peak = 0usize;
-    let mut max_v = vals[0];
-    let mut i = 1;
-    while i < FINE_WINDOW {
-        if vals[i] > max_v {
-            max_v = vals[i];
-            peak = i;
-        }
-        i += 1;
-    }
-    if max_v <= min_peak {
-        return None;
-    }
-
-    // Authentic stock (`0x9D00E3D0`, `0x9D00E63C`) multiplies `COIL_PITCH` by 1-based coil index (`1..=33` / `1..=21`).
-    let base = (coils[peak] as i32) * COIL_PITCH;
-
-    let raw_pos = match peak {
-        1 | 2 | 3 => {
-            let m1 = vals[peak - 1] as i32;
-            let c = vals[peak] as i32;
-            let p1 = vals[peak + 1] as i32;
-
-            let d3 = 2 * (2 * c - m1 - p1);
-            let off5 = if d3 > 0 {
-                (-((m1 - p1) * COIL_PITCH) / d3).clamp(-(COIL_PITCH / 2), COIL_PITCH / 2)
-            } else {
-                0
-            };
-            let s5 = base + off5;
-
-            let d4 = if p1 >= m1 && peak + 2 < FINE_WINDOW {
-                m1 + vals[peak + 2] as i32 - c - p1
-            } else if p1 < m1 && peak >= 2 {
-                vals[peak - 2] as i32 - m1 - c + p1
-            } else {
-                0
-            };
-
-            let s4 = if d4 < 0 {
-                let off4 = (((m1 - p1) * COIL_PITCH) / d4).clamp(-COIL_PITCH, COIL_PITCH);
-                base + off4
-            } else {
-                s5
-            };
-
-            if (s5 - s4).abs() > COIL_PITCH {
-                s5
-            } else {
-                // Adaptive DC-invariant s5 -> s4 blend keyed on `|off5| / (COIL_PITCH / 2)`:
-                // - N.00 (`|off5|=0`):   100% s5 (minimum noise; eliminates s4 m2/p2 switch step under tilt)
-                // - N.25 (`|off5|=288`):  50% s5 + 50% s4 (matches stock S-curve cancellation)
-                // - N.50 (`|off5|=576`): 100% s4 from both sides of `c == p1` even on 40° tilted bells,
-                //   cutting N.50 midpoint noise by ~42-51% with 0.000-count continuity across peak flips.
-                let w4 = off5.abs().min(COIL_PITCH / 2);
-                s5 + (w4 * (s4 - s5)) / (COIL_PITCH / 2)
-            }
-        }
-        0 => {
-            let num = (vals[0] as i32 - vals[1] as i32).max(0);
-            let den = (vals[0] as i32 - vals[2] as i32).max(1);
-            base - ((num * COIL_PITCH) / (2 * den)).min(COIL_PITCH / 2)
-        }
-        _ => {
-            let num = (vals[4] as i32 - vals[3] as i32).max(0);
-            let den = (vals[4] as i32 - vals[2] as i32).max(1);
-            base + ((num * COIL_PITCH) / (2 * den)).min(COIL_PITCH / 2)
-        }
-    };
-
-    Some((coils[peak], raw_pos.max(0) as u32))
-}
-
-/// Fast octant Euclidean norm approximation (`max + 0.398 * min`, <= 3.5% error) without integer square root.
-#[inline]
-fn fast_hypot(a: u32, b: u32) -> u32 {
-    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
-    (hi * 246 + lo * 102) >> 8
-}
-
-/// Symmetric signed power-of-two shift toward zero (eliminates negative-direction `>>` stall bias).
-#[inline(always)]
-fn div_pow2_sym(x: i32, sh: u32) -> i32 {
-    if x >= 0 {
-        x >> sh
-    } else {
-        -((-x) >> sh)
-    }
-}
-
-/// Symmetric signed decay step toward zero with guaranteed 1-LSB convergence to exact target.
-#[inline(always)]
-fn decay_step_sym(diff: i32, sh: u32) -> i32 {
-    if diff == 0 {
-        return 0;
-    }
-    let step = div_pow2_sym(diff, sh);
-    if step == 0 {
-        diff.signum()
-    } else {
-        step
-    }
-}
-
-/// Bit-exact 32-bit `Q12` exponential step without 64-bit software multiply (`__muldi3`).
-#[inline]
-fn step_q12(state: &mut i32, target: i32, alpha_q12: i32) {
-    let diff = target - *state;
-    if diff == 0 {
-        return;
-    }
-    let mag = diff.unsigned_abs();
-    let alpha = alpha_q12 as u32;
-    let hi_p = (mag >> 8) * alpha;
-    let lo_p = (mag & 0xFF) * alpha;
-    let mut step = (hi_p >> 4) + ((((hi_p & 0xF) << 8) + lo_p) >> 12);
-    if step == 0 {
-        step = 1;
-    }
-    if diff > 0 {
-        *state += step as i32;
-    } else {
-        *state -= step as i32;
-    }
-}
-
-/// Clean 2D speed-coupled 1-pole post-FIR coordinate filter (`fc ~ 7.5 Hz` static -> `~180 Hz` moving,
-/// `< 1.0 ms` total moving lag including 0.5 ms 500 Hz Nyquist FIR zero).
-///
-/// Key properties verified against `v16` regressions:
-/// - 500 Hz FIR zero `(r[n] + r[n-1]) / 2` runs *before* velocity and error gating (500 Hz glitches cannot pump `alpha`).
-/// - No `serr_q0` lag-feedback loop (zero limit-cycle oscillation on slow `1..5 counts/ms` ramps).
-/// - Fixed `VEL_CLAMP_Q8 = 256 << 8` and symmetric round-toward-zero shifts (`+v` and `-v` settle to exact `0`).
-struct CoordFilter {
-    s1x: i32,
-    s1y: i32,
-    ex_q4: i32,
-    ey_q4: i32,
-    vx_q8: i32,
-    vy_q8: i32,
-    prev_rx: i32,
-    prev_ry: i32,
-    prev_a: i32,
-    max_x: u16,
-    max_y: u16,
-    initialized: bool,
-}
-
-impl CoordFilter {
-    const A_LO_Q12: i32 = 96; // ~3.7 Hz true-AFK hold (~0.07 px static stability on 44 mm area)
-    const A_HI_Q12: i32 = 2800; // ~180 Hz moving (< 1.0 ms total lag — no heavy stock smoothing)
-    const SPD_LO_Q8: u32 = 192; // 0.75 counts/ms (opens gently right above static tremor floor)
-    const SPD_HI_Q8: u32 = 2240; // 8.75 counts/ms (exact 2048 span -> << 1 Q12 without division)
-    const ERR_DEAD_Q0: u32 = 56; // Strictly above max 34-cnt slow-loop lag -> zero tripwire snaps
-    const VEL_CLAMP_Q8: i32 = 256 << 8; // 256.0 counts/ms in Q8
-    const MAX_A_DROP: i32 = 32;
-    const MAX_A_RISE_SLOW: i32 = 128; // Silky-smooth alpha glide on slow/medium loops (zero sharp accel)
-    const MAX_A_RISE_FAST: i32 = 960; // Instant breakout on fast osu! flicks (err_q0 > 56)
-
-    const fn new(max_x: u16, max_y: u16) -> Self {
-        Self {
-            s1x: 0,
-            s1y: 0,
-            ex_q4: 0,
-            ey_q4: 0,
-            vx_q8: 0,
-            vy_q8: 0,
-            prev_rx: 0,
-            prev_ry: 0,
-            prev_a: Self::A_LO_Q12,
-            max_x,
-            max_y,
-            initialized: false,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.ex_q4 = 0;
-        self.ey_q4 = 0;
-        self.vx_q8 = 0;
-        self.vy_q8 = 0;
-        self.prev_rx = 0;
-        self.prev_ry = 0;
-        self.prev_a = Self::A_LO_Q12;
-        self.initialized = false;
-    }
-
-    fn filter(&mut self, rx: u16, ry: u16) -> (u16, u16) {
-        let rx_i = i32::from(rx);
-        let ry_i = i32::from(ry);
-        if !self.initialized {
-            self.s1x = rx_i << 12;
-            self.s1y = ry_i << 12;
-            self.ex_q4 = rx_i << 4;
-            self.ey_q4 = ry_i << 4;
-            self.vx_q8 = 0;
-            self.vy_q8 = 0;
-            self.prev_rx = rx_i;
-            self.prev_ry = ry_i;
-            self.prev_a = Self::A_LO_Q12;
-            self.initialized = true;
-            return (rx.min(self.max_x), ry.min(self.max_y));
-        }
-
-        // Exact half-sample linear-phase 500 Hz Nyquist FIR zero (`Q1`) BEFORE velocity/error gating.
-        let fx_q1 = rx_i + self.prev_rx;
-        let fy_q1 = ry_i + self.prev_ry;
-        self.prev_rx = rx_i;
-        self.prev_ry = ry_i;
-
-        // Post-FIR velocity envelope with symmetric round-toward-zero convergence.
-        let sdx_q4 = decay_step_sym((fx_q1 << 3) - self.ex_q4, 2);
-        let sdy_q4 = decay_step_sym((fy_q1 << 3) - self.ey_q4, 2);
-        self.ex_q4 += sdx_q4;
-        self.ey_q4 += sdy_q4;
-
-        let dx_c = (sdx_q4 << 4).clamp(-Self::VEL_CLAMP_Q8, Self::VEL_CLAMP_Q8);
-        let dy_c = (sdy_q4 << 4).clamp(-Self::VEL_CLAMP_Q8, Self::VEL_CLAMP_Q8);
-        self.vx_q8 += decay_step_sym(dx_c - self.vx_q8, 3);
-        self.vy_q8 += decay_step_sym(dy_c - self.vy_q8, 3);
-
-        let vx_q6 = self.vx_q8.unsigned_abs() >> 2;
-        let vy_q6 = self.vy_q8.unsigned_abs() >> 2;
-        let spd_q8 = fast_hypot(vx_q6, vy_q6) << 2;
-
-        // Large-jump escape using post-FIR position (immune to 500 Hz alternating glitches).
-        let cur_x = (self.s1x + 2048) >> 12;
-        let cur_y = (self.s1y + 2048) >> 12;
-        let ex_u = ((fx_q1 >> 1) - cur_x).unsigned_abs();
-        let ey_u = ((fy_q1 >> 1) - cur_y).unsigned_abs();
-        let err_q0 = fast_hypot(ex_u, ey_u);
-        let err_over = err_q0.saturating_sub(Self::ERR_DEAD_Q0);
-        let err_spd_q8 = err_over << 5;
-        let spd_eff = spd_q8.max(err_spd_q8);
-
-        let a_tgt = if spd_eff <= Self::SPD_LO_Q8 {
-            Self::A_LO_Q12
-        } else if spd_eff >= Self::SPD_HI_Q8 {
-            Self::A_HI_Q12
-        } else {
-            // Convex 0.25*u + 0.75*u^2 curve over 0.75..8.75 cnt/ms (exact 2048 Q8 span -> << 1 Q12):
-            // non-zero initial slope caps slow-loop lag <= 34 cnt (< ERR_DEAD = 56 -> 0 stick-slip whips),
-            // while staying low across 1.4..6.0 cnt/ms to preserve v22's ~0.25..0.50 px loop smoothness.
-            let u = ((spd_eff - Self::SPD_LO_Q8) << 1) as i32;
-            let t = (u >> 2) + ((3 * ((u * u) >> 12)) >> 2);
-            Self::A_LO_Q12 + (((Self::A_HI_Q12 - Self::A_LO_Q12) * t) >> 12)
-        };
-        let max_rise = if err_over > 0 {
-            Self::MAX_A_RISE_FAST
-        } else {
-            Self::MAX_A_RISE_SLOW
-        };
-        let a_floor = (self.prev_a - Self::MAX_A_DROP).max(Self::A_LO_Q12);
-        let a_ceil = (self.prev_a + max_rise).min(Self::A_HI_Q12);
-        let a = a_tgt.min(a_ceil).max(a_floor);
-        self.prev_a = a;
-
-        step_q12(&mut self.s1x, fx_q1 << 11, a);
-        step_q12(&mut self.s1y, fy_q1 << 11, a);
-
-        let ox = ((self.s1x + 2048) >> 12).clamp(0, i32::from(self.max_x)) as u16;
-        let oy = ((self.s1y + 2048) >> 12).clamp(0, i32::from(self.max_y)) as u16;
-        (ox, oy)
-    }
-}
-
-/// Apply stock piecewise-linear edge/nonlinearity correction LUT (`0x9D01AEF0` / `0x9D01AFBC`) via binary search.
-fn linearize_axis(
-    raw: u32,
-    lut: &[u32],
-    min_val: u32,
-    max_clamp: u32,
-    out_clamp: u32,
-    step: u32,
-) -> u32 {
-    if raw <= min_val {
-        return min_val;
-    }
-    if raw >= max_clamp || lut.len() < 2 {
-        return out_clamp;
-    }
-    let mut lo = 0usize;
-    let mut hi = lut.len() - 1;
-    if raw > lut[hi] {
-        return out_clamp;
-    }
-    while lo + 1 < hi {
-        let mid = (lo + hi) >> 1;
-        if lut[mid] <= raw {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let lo_v = lut[lo];
-    let hi_v = lut[lo + 1];
-    let span = (hi_v - lo_v).max(1);
-    min_val + (lo as u32) * step + ((raw - lo_v) * step) / span
-}
-
 /// Scale, clamp `[0..=max_out]`, and mirror (stock `flip_x = 1`, `flip_y = 1`).
 #[inline]
 fn finalize_coord(linearized: u32, offset: i32, max_out: u32) -> u16 {
@@ -1089,50 +787,16 @@ fn finalize_coord(linearized: u32, offset: i32, max_out: u32) -> u16 {
 
 /// Read raw active-low ExpressKey bitmask (`bits 0..1` = RF0..1, `bits 2..7` = RE0..5).
 #[inline]
-fn read_express_keys_raw() -> u8 {
+pub fn read_express_keys_raw() -> u8 {
     let f = !PORTF.port().read() & 0x03;
     let e = !PORTE.port().read() & 0x3F;
     (f | (e << 2)) as u8
-}
-
-/// Update Fixed-TX window center (`center_x` / `center_y`) with gentle midpoint hysteresis (`~6%` of peak,
-/// `~0.035` coil pitch) so loops grazing `N.50` never chatter the physical TX coil while all 4 symmetric
-/// coils needed by `s4` remain inside the 5-coil window.
-#[inline]
-fn update_tx_center(
-    cur_center: usize,
-    coils: &[usize; FINE_WINDOW],
-    sigs: &[u32; FINE_WINDOW],
-    new_peak: usize,
-) -> usize {
-    if new_peak == cur_center || cur_center.abs_diff(new_peak) > 1 {
-        return new_peak;
-    }
-    let mut cur_sig = 0u32;
-    let mut new_sig = 0u32;
-    let mut i = 0usize;
-    while i < FINE_WINDOW {
-        if coils[i] == cur_center {
-            cur_sig = sigs[i];
-        } else if coils[i] == new_peak {
-            new_sig = sigs[i];
-        }
-        i += 1;
-    }
-    if new_sig > cur_sig + (cur_sig >> 4).max(10) {
-        new_peak
-    } else {
-        cur_center
-    }
 }
 
 /// Persistent scanner state for coarse acquisition, fixed-TX 5x5 tracking, per-axis ring-down AGC,
 /// coherent entry/working-hover/event-driven AFC, and ExpressKeys.
 pub struct Scanner {
     locked: bool,
-    hover_polished: bool,
-    hover_polish_hits: u8,
-    hover_fringe_hits: u8,
     agc_x: u8,
     agc_y: u8,
     center_x: usize,
@@ -1144,13 +808,9 @@ pub struct Scanner {
     retrack_peak_y: u32,
     recover_hits: u8,
     last_tx_end_t4: u32,
-    #[allow(dead_code)]
     diag_slot: u8,
-    #[allow(dead_code)]
     diag_is_y: bool,
-    #[allow(dead_code)]
     diag_snap: [u8; 12],
-    #[allow(dead_code)]
     diag_overrun_acc: u8,
     coarse_slot: usize,
     weak_hits: u8,
@@ -1161,11 +821,26 @@ pub struct Scanner {
     self_leak_x: u16,
     self_leak_y: u16,
     last_frame: Option<PenFrame>,
+    last_trace_mode: u8,
     was_in_range: bool,
     stable_keys: u8,
     raw_keys: u8,
     key_hits: u8,
     smooth_2d: CoordFilter,
+}
+
+/// Only immutable per-frame data. No pin, timer or USB changes are made
+/// while preparing it. An in-progress plan is discarded on USB reset.
+struct ScanPlan {
+    x_coils: [usize; FINE_WINDOW],
+    y_coils: [usize; FINE_WINDOW],
+    cfg: BurstCfg,
+    tx_cyc: u32,
+    settle_x_ticks: u32,
+    settle_y_ticks: u32,
+    leak_x: u32,
+    leak_y: u32,
+    first_step: usize,
 }
 
 impl Scanner {
@@ -1247,9 +922,6 @@ impl Scanner {
 
         Self {
             locked: false,
-            hover_polished: false,
-            hover_polish_hits: 0,
-            hover_fringe_hits: 0,
             agc_x: 0,
             agc_y: 0,
             center_x: 1,
@@ -1274,11 +946,12 @@ impl Scanner {
             self_leak_x,
             self_leak_y,
             last_frame: None,
+            last_trace_mode: 0,
             was_in_range: false,
             stable_keys: 0,
             raw_keys: 0,
             key_hits: 0,
-            smooth_2d: CoordFilter::new(MAX_X, MAX_Y),
+            smooth_2d: CoordFilter::new(),
         }
     }
 
@@ -1300,14 +973,10 @@ impl Scanner {
         None
     }
 
-    /// Post-SOF quiet guard ticks (`@ 60 MHz`) before starting a frame scan:
-    /// - `16..=19` (11-burst hover/resonance band with full unmeasured `tx_sample_fast` prime): `1_200` ticks (`20 us`),
-    ///   clearing post-SOF USB EP81..EP83 before prime RX starts (`Y[0]` RX/ADC at `~150 us`) with `>= +23 us` 3-cyc margin.
-    /// - `15` (11-burst drag band, `504 kHz`): `900` ticks (`15 us`, `>= +19 us` 3-cyc margin).
-    /// - `14` (11-burst prime lower edge, `500 kHz`): `600` ticks (`10 us`, `>= +18 us` 3-cyc margin).
-    /// - `< 14` or `>= 20` (10-burst scan without prime): `2_100` ticks (`35 us`, `>= +60 us` 3-cyc margin).
+    /// Post-SOF quiet guard ticks at 60 MHz. Lower carrier frequencies
+    /// take longer per burst. Keep at least 10 us before the prime burst.
     #[inline]
-    pub fn sof_guard_ticks(&self) -> u32 {
+    fn sof_guard_ticks(&self) -> u32 {
         match self.tx_freq_idx {
             16..=19 => 1_200,
             15 => 900,
@@ -1329,8 +998,7 @@ impl Scanner {
         }
     }
 
-    /// Reset transient tracking and key-debounce state on USB bus reset / deconfiguration.
-    pub fn reset_for_usb_reset(&mut self) {
+    pub fn usb_disconnected(&mut self) {
         self.reset_tracking();
         self.was_in_range = false;
         self.stable_keys = 0;
@@ -1340,9 +1008,6 @@ impl Scanner {
 
     fn reset_tracking(&mut self) {
         self.locked = false;
-        self.hover_polished = false;
-        self.hover_polish_hits = 0;
-        self.hover_fringe_hits = 0;
         self.agc_x = 0;
         self.agc_y = 0;
         self.prev_peak_x = 0;
@@ -1351,6 +1016,7 @@ impl Scanner {
         self.recover_hits = 0;
         self.diag_slot = 0;
         self.diag_overrun_acc = 0;
+        self.weak_hits = 0;
         self.miss_hits = 0;
         self.last_frame = None;
         self.coarse_slot = DEFAULT_COARSE_SLOT;
@@ -1359,9 +1025,15 @@ impl Scanner {
 
     /// Hold the last valid frame briefly across 1-2 ms hover threshold dips before dropping to OOR (`0xC0`).
     fn handle_drop(&mut self) -> Option<PenFrame> {
+        self.weak_hits = 0;
+        self.recover_hits = 0;
         self.miss_hits = self.miss_hits.saturating_add(1);
         if self.miss_hits < OOR_DROP_HITS {
-            if let Some(frame) = self.last_frame {
+            if let Some(mut frame) = self.last_frame {
+                if self.last_trace_mode != usb::trace_mode() {
+                    frame.tilt_x = 0;
+                    frame.tilt_y = 0;
+                }
                 return Some(frame);
             }
         }
@@ -1425,49 +1097,6 @@ impl Scanner {
         let base_y = u32::from(self.passive_y[cy - 1]) + u32::from(self.self_leak_y);
         let base_x = u32::from(self.passive_x[cx - 1]) + u32::from(self.self_leak_x);
         (sy.saturating_sub(base_y) + sx.saturating_sub(base_x)) >> 1
-    }
-
-    /// One-shot `±2` fine resonance polish around `self.tx_freq_idx` run once after descending from high
-    /// entry (`z ~ 14 mm`, unloaded `fi ~ 16`) into working hover (`z ~ 2..6 mm`, PCB-loaded `fi ~ 17`),
-    /// locking onto true working resonance while keeping active tracking 100% free of periodic `PR2` writes.
-    fn polish_hover_freq(&mut self) -> bool {
-        let center_fi = self.tx_freq_idx.min(PWM_PR2_SET0.len() - 1);
-        let cur_sig = self.measure_coherent_freq(self.center_x, self.center_y, center_fi);
-        let mut best_fi = center_fi;
-        let mut best_sig = cur_sig;
-        let lo = center_fi.saturating_sub(2);
-        let hi = (center_fi + 2).min(PWM_PR2_SET0.len() - 1);
-        let mut fi = lo;
-        while fi <= hi {
-            if fi != center_fi {
-                let sig = self.measure_coherent_freq(self.center_x, self.center_y, fi);
-                if sig > best_sig {
-                    best_sig = sig;
-                    best_fi = fi;
-                }
-            }
-            fi += 1;
-        }
-        self.hover_polished = true;
-        self.hover_polish_hits = 0;
-        self.hover_fringe_hits = 0;
-        let switched = best_fi != center_fi
-            && best_sig > PEN_DETECT_DELTA
-            && best_sig > cur_sig + (cur_sig >> 5).max(8);
-        let target_fi = if switched { best_fi } else { center_fi };
-        let target_pr2 = u32::from(PWM_PR2_SET0[target_fi]);
-        if TIMER2.pr().read() != target_pr2 {
-            wait_t2_edge();
-            TIMER2.pr().write(target_pr2);
-        }
-        usb::poll();
-        if switched {
-            self.tx_freq_idx = best_fi;
-            self.lock_fi = best_fi;
-            true
-        } else {
-            false
-        }
     }
 
     /// Sweep all 8 coarse TX frequencies at `(cx, cy)` using multi-burst coherent probing,
@@ -1601,9 +1230,6 @@ impl Scanner {
         self.prev_peak_x = 0;
         self.prev_peak_y = 0;
         self.lock_fi = self.tx_freq_idx;
-        self.hover_polished = best_x_sig >= HOVER_POLISH_SIG && best_y_sig >= HOVER_POLISH_SIG;
-        self.hover_polish_hits = 0;
-        self.hover_fringe_hits = 0;
         self.retrack_peak_y = 0;
         self.recover_hits = 0;
         self.diag_slot = 0;
@@ -1621,21 +1247,73 @@ impl Scanner {
         true
     }
 
+    /// Compute frequency, gain and multiplexer settings during the idle
+    /// part of the preceding USB frame. This routine performs no I/O.
+    fn plan(&self) -> ScanPlan {
+        let tx_cx = self.center_x;
+        let tx_cy = self.center_y;
+        let fi = self.tx_freq_idx.min(PWM_PR2_SET0.len() - 1);
+        let (tx_x_cyc, settle_x, sstep_x) = agc_params(self.agc_x);
+        let (tx_y_cyc, settle_y, sstep_y) = agc_params(self.agc_y);
+        // Unified TX pulse count across all 10 bursts guarantees identical LC-tank drive across X and Y
+        // while `SETTLE1` (`9 / 11 us`) stays independently controlled per axis.
+        let tx_cyc = tx_x_cyc.min(tx_y_cyc);
+        let settle_x_ticks = settle_x * 60;
+        let settle_y_ticks = settle_y * 60;
+        let sstep_max = usize::from(sstep_x.max(sstep_y).min(1));
+        // PCB self-ring-down decays fast (~1.5 us tau -> ~0.25x for +2 us settle at sstep=1).
+        let leak_x = u32::from(self.self_leak_x) >> (sstep_x << 1);
+        let leak_y = u32::from(self.self_leak_y) >> (sstep_y << 1);
+
+        let tx_half_odd = ((tx_cyc >> 1) & 1) as usize;
+        // For `14..=19` (P = 115..120, 500..522 kHz — covering 100% of hover/drag resonance bins at
+        // `T_bb = 40`), prepend 1 full unmeasured `tx_sample_fast` prime burst on `Y[0]` (discarding its
+        // result). Its RX/ADC runs inside `Y[0]`'s existing `gap_target` wait (`0 us` extra frame time!),
+        // bringing BOTH the stylus LC tank AND AFE clamp/bias + ADC S&H to exact steady state before `Y[0]`
+        // (zero `-38` ADC cold-AFE dip, zero overcharge snaps). Extreme bins `< 14` / `>= 20` use 10 bursts
+        // with full `35 us` SOF guard to keep `>= +60 us` 1.000 ms headroom even at 3 cyc/insn 2-WS Flash.
+        let use_prime = fi >= 14 && fi <= 19;
+
+        let cfg = BurstCfg {
+            tx_xb: u32::from(x_coil_byte(tx_cx)) << 8,
+            tx_yb: u32::from(y_coil_byte(tx_cy)) & 0x003F,
+            pr2: u32::from(PWM_PR2_SET0[fi]),
+            oc1rs: u32::from(PWM_OC1RS_SET0[fi]),
+            gap_target: u32::from(BURST_GAP_TARGETS[sstep_max][tx_half_odd][fi]),
+            adc_pitch: u32::from(ADC_PITCH_TICKS[fi]),
+        };
+
+        ScanPlan {
+            x_coils: centered_5_coils(tx_cx, X_COIL_COUNT),
+            y_coils: centered_5_coils(tx_cy, Y_COIL_COUNT),
+            cfg,
+            tx_cyc,
+            settle_x_ticks,
+            settle_y_ticks,
+            leak_x,
+            leak_y,
+            first_step: if use_prime { 0 } else { 1 },
+        }
+    }
+
     /// Stock Fixed-TX (`TX = (center_x, center_y)`) symmetric interleaved 10-burst scan preceded by
     /// 1 full unmeasured `tx_sample_fast` prime burst (`fi` in `14..=19`):
-    /// `(prime Y[0]), Y[0], Y[4], X[0], X[4], Y[1], Y[3], X[1], X[3], Y[2], X[2]`, followed by `usb::poll()`.
+    /// `(prime Y[0]), Y[0], Y[4], X[0], X[4], Y[1], Y[2], Y[3], X[1], X[2], X[3]`, followed by `usb::poll()`.
     ///
     /// The full prime burst brings BOTH the stylus LC tank (`~99.3%`) AND the AFE clamp/unclamp bias
     /// + ADC S&H to exact steady state before `Y[0]` inside `Y[0]`'s existing `gap_target` wait (`0 us`
-    /// extra frame time), with zero risk of overcharging `Y[0]`; every mirror pair is measured back-to-back
-    /// (`dt = 1` slot) with identical `tx_cyc` and mod-4 integer-period `Timer2` pacing.
+    /// extra frame time), with zero risk of overcharging `Y[0]` with identical `tx_cyc`
+    /// and mod-4 integer-period `Timer2` pacing.
+    #[inline(never)]
     fn scan_xy_uniform(
         &mut self,
         x_coils: &[usize; FINE_WINDOW],
         x_sigs: &mut [u32; FINE_WINDOW],
         y_coils: &[usize; FINE_WINDOW],
         y_sigs: &mut [u32; FINE_WINDOW],
-    ) -> (u32, u32, u32, u32, u8) {
+        plan: &ScanPlan,
+        quiet_start: Option<u32>,
+    ) -> (Peak, Peak, u32, u32, u8) {
         /// Centered-triplet scan schedule: `(is_x, window_slot_idx)`.
         /// Outer wings (`Y0, Y4, X0, X4`) run first right after the unmeasured prime burst; then each
         /// axis measures `(s[1], s[2], s[3])` contiguously so center `s[2]` sits at the exact `0.00 us`
@@ -1657,41 +1335,18 @@ impl Scanner {
 
         let tx_cx = self.center_x;
         let tx_cy = self.center_y;
-        let fi = self.tx_freq_idx.min(PWM_PR2_SET0.len() - 1);
-        let (tx_x_cyc, settle_x, sstep_x) = agc_params(self.agc_x);
-        let (tx_y_cyc, settle_y, sstep_y) = agc_params(self.agc_y);
-        // Unified TX pulse count across all 10 bursts guarantees identical LC-tank drive across X and Y
-        // while `SETTLE1` (`9 / 11 us`) stays independently controlled per axis.
-        let tx_cyc = tx_x_cyc.min(tx_y_cyc);
-        let settle_x_ticks = settle_x * 60;
-        let settle_y_ticks = settle_y * 60;
-        let sstep_max = usize::from(sstep_x.max(sstep_y).min(1));
-        // PCB self-ring-down decays fast (~1.5 us tau -> ~0.25x for +2 us settle at sstep=1).
-        let leak_x = u32::from(self.self_leak_x) >> (sstep_x << 1);
-        let leak_y = u32::from(self.self_leak_y) >> (sstep_y << 1);
+        let ScanPlan {
+            cfg,
+            tx_cyc,
+            settle_x_ticks,
+            settle_y_ticks,
+            leak_x,
+            leak_y,
+            first_step,
+            ..
+        } = *plan;
         let mut gap_overruns = 0u8;
-
-        let tx_half_odd = ((tx_cyc >> 1) & 1) as usize;
-        // For `14..=19` (P = 115..120, 500..522 kHz — covering 100% of hover/drag resonance bins at
-        // `T_bb = 40`), prepend 1 full unmeasured `tx_sample_fast` prime burst on `Y[0]` (discarding its
-        // result). Its RX/ADC runs inside `Y[0]`'s existing `gap_target` wait (`0 us` extra frame time!),
-        // bringing BOTH the stylus LC tank AND AFE clamp/bias + ADC S&H to exact steady state before `Y[0]`
-        // (zero `-38` ADC cold-AFE dip, zero overcharge snaps). Extreme bins `< 14` / `>= 20` use 10 bursts
-        // with full `35 us` SOF guard to keep `>= +60 us` 1.000 ms headroom even at 3 cyc/insn 2-WS Flash.
-        let use_prime = fi >= 14 && fi <= 19;
-
-        let cfg = BurstCfg {
-            tx_xb: u32::from(x_coil_byte(tx_cx)) << 8,
-            tx_yb: u32::from(y_coil_byte(tx_cy)) & 0x003F,
-            pr2: u32::from(PWM_PR2_SET0[fi]),
-            oc1rs: u32::from(PWM_OC1RS_SET0[fi]),
-            gap_target: u32::from(BURST_GAP_TARGETS[sstep_max][tx_half_odd][fi]),
-            adc_pitch: u32::from(ADC_PITCH_TICKS[fi]),
-        };
-
-        let mut x_max_sig = 0u32;
         let mut x_max_s = 0u32;
-        let mut y_max_sig = 0u32;
         let mut y_max_s = 0u32;
 
         // Unified 10/11-burst loop: when `use_prime` (`14..=19`), `step == 0` runs the full
@@ -1699,7 +1354,20 @@ impl Scanner {
         // (`step = 1..=10`). Raw ADC sums are stored directly into `x_sigs`/`y_sigs` and baseline/leak
         // subtraction is deferred until after the final burst so every inter-burst gap has minimal
         // overhead (`~85` ticks saved per gap @ 3 cyc/insn -> `ALL_GAPS_IDENTICAL = True` across fi=4..27).
-        let first_step = if use_prime { 0usize } else { 1usize };
+        if let Some(start) = quiet_start {
+            let guard = self.sof_guard_ticks();
+            loop {
+                let t = crate::regs::TIMER5.tmr().read();
+                let elapsed = if t >= start {
+                    t - start
+                } else {
+                    60_000 - start + t
+                };
+                if elapsed >= guard {
+                    break;
+                }
+            }
+        }
         let mut step = first_step;
         while step <= SCAN_ORDER.len() {
             let is_prime = step == 0;
@@ -1712,7 +1380,10 @@ impl Scanner {
             let (rx_bits, settle_ticks) = if is_x {
                 (u32::from(x_coil_byte(x_coils[idx])) << 8, settle_x_ticks)
             } else {
-                (u32::from(y_coil_byte(y_coils[idx])) & 0x003F, settle_y_ticks)
+                (
+                    u32::from(y_coil_byte(y_coils[idx])) & 0x003F,
+                    settle_y_ticks,
+                )
             };
             let (raw_s, peak_s) = tx_sample_fast(
                 &cfg,
@@ -1742,29 +1413,13 @@ impl Scanner {
 
         // Subtract per-coil passive baseline + center self-leak after the 10th burst finishes so
         // inter-burst gaps stay ultra-tight and symmetric.
-        let mut idx = 0usize;
-        while idx < FINE_WINDOW {
-            let xc = x_coils[idx];
-            let x_base = u32::from(self.passive_x[xc - 1]) + if xc == tx_cx { leak_x } else { 0 };
-            let xs = x_sigs[idx].saturating_sub(x_base);
-            x_sigs[idx] = xs;
-            if xs > x_max_sig {
-                x_max_sig = xs;
-            }
-            let yc = y_coils[idx];
-            let y_base = u32::from(self.passive_y[yc - 1]) + if yc == tx_cy { leak_y } else { 0 };
-            let ys = y_sigs[idx].saturating_sub(y_base);
-            y_sigs[idx] = ys;
-            if ys > y_max_sig {
-                y_max_sig = ys;
-            }
-            idx += 1;
-        }
+        let xp = compensate(x_sigs, &self.passive_x, x_coils[0], tx_cx, leak_x);
+        let yp = compensate(y_sigs, &self.passive_y, y_coils[0], tx_cy, leak_y);
 
-        // Service USB SIE right after the 10th burst (`X[2]`) so all 9 inter-burst gaps have zero USB jitter.
+        // Service USB SIE right after the 10th burst (`X[3]`) so all 9 inter-burst gaps have zero USB jitter.
         usb::poll();
 
-        (x_max_sig, y_max_sig, x_max_s, y_max_s, gap_overruns)
+        (xp, yp, x_max_s, y_max_s, gap_overruns)
     }
 
     /// Event-driven coherent frequency sweep run only when signal drops off-band (`< WEAK_SIGNAL_DELTA`
@@ -1788,114 +1443,73 @@ impl Scanner {
         }
     }
 
-    /// Execute one undisturbed phase-coherent Fixed-TX uniform Y/X scan cycle locked inside 1.000 ms USB SOF.
-    pub fn scan_frame(&mut self) -> Option<PenFrame> {
+    /// Prepare the next locked scan before waiting for SOF. The callback
+    /// keeps USB and queued events serviced, then either returns the start
+    /// of a short quiet interval or finishes a longer guard itself.
+    /// Cold acquisition may take several frames and runs before this wait.
+    pub fn scan_frame(&mut self, synchronize: impl FnOnce(u32) -> Option<u32>) -> Option<PenFrame> {
         if !self.locked && !self.coarse_acquire() {
             return None;
         }
-
-        let mut frame_start_t4 = TIMER4.tmr().read();
-        let mut fi_used = self.tx_freq_idx;
-        let mut agc_x_used = self.agc_x;
-        let mut agc_y_used = self.agc_y;
-
-        let x_coils = centered_5_coils(self.center_x, X_COIL_COUNT);
-        let y_coils = centered_5_coils(self.center_y, Y_COIL_COUNT);
+        let plan = &self.plan();
+        let fi_used = self.tx_freq_idx;
+        let agc_x_used = self.agc_x;
+        let agc_y_used = self.agc_y;
+        let x_coils = &plan.x_coils;
+        let y_coils = &plan.y_coils;
         let mut x_sigs = [0u32; FINE_WINDOW];
         let mut y_sigs = [0u32; FINE_WINDOW];
-        let (
-            mut x_max_sig,
-            mut y_max_sig,
-            mut x_max_s,
-            mut y_max_s,
-            mut gap_overruns,
-        ) = self.scan_xy_uniform(&x_coils, &mut x_sigs, &y_coils, &mut y_sigs);
+        let quiet_start = synchronize(self.sof_guard_ticks());
+        if !usb::is_configured() {
+            return None;
+        }
+        let frame_start_t4 = TIMER4.tmr().read();
+        let (xp, yp, x_max_s, y_max_s, gap_overruns) = self.scan_xy_uniform(
+            x_coils,
+            &mut x_sigs,
+            y_coils,
+            &mut y_sigs,
+            plan,
+            quiet_start,
+        );
+        let (x_max_sig, y_max_sig) = (xp.value, yp.value);
+        let strength = x_max_sig.min(y_max_sig);
 
-        // Instant AGC drop recovery on rapid lift-off so weak hover never drops prematurely.
-        if (self.agc_x > 0 || self.agc_y > 0)
-            && (x_max_sig <= WEAK_SIGNAL_DELTA || y_max_sig <= WEAK_SIGNAL_DELTA)
-        {
+        // A weak peak can produce a single unreliable coordinate and a
+        // new proximity transition on a lift. Only start tracking at a
+        // level where both axes pass the weak-step guard. Wait locally
+        // before retrying coarse search, without sending a stale report.
+        if self.last_frame.is_none() && strength < WEAK_STEP_GUARD_SIG {
+            self.miss_hits = self.miss_hits.saturating_add(1);
+            if strength <= PEN_DETECT_DELTA || self.miss_hits >= ENTRY_WAIT_SCANS {
+                self.reset_tracking();
+            }
+            return None;
+        }
+        // On rapid lift, restore full gain for the next SOF.
+        if (self.agc_x > 0 || self.agc_y > 0) && strength <= WEAK_SIGNAL_DELTA {
             self.agc_x = 0;
             self.agc_y = 0;
-            agc_x_used = 0;
-            agc_y_used = 0;
-            frame_start_t4 = TIMER4.tmr().read();
-            (
-                x_max_sig,
-                y_max_sig,
-                x_max_s,
-                y_max_s,
-                gap_overruns,
-            ) = self.scan_xy_uniform(&x_coils, &mut x_sigs, &y_coils, &mut y_sigs);
+            return self.handle_drop();
         }
-
+        // The initial sweep already refined the peak. Repeating it on a
+        // strong signal steals several SOFs in the middle of a stroke.
+        let scan_dur_ticks = t4_elapsed(frame_start_t4);
         let mut afc_changed = false;
         let mut multi_ms_event = false;
-
-        // One-shot working-hover resonance polish once the pen descends from high entry (`z ~ 14 mm`,
-        // `fi ~ 16`) into normal hover (`z ~ 2..6 mm`, `fi ~ 17`).
-        if !self.hover_polished {
-            if self.agc_x == 0
-                && self.agc_y == 0
-                && x_max_sig >= HOVER_POLISH_SIG
-                && y_max_sig >= HOVER_POLISH_SIG
-            {
-                self.hover_polish_hits = self.hover_polish_hits.saturating_add(1);
-                if self.hover_polish_hits >= HOVER_POLISH_HITS {
-                    multi_ms_event = true;
-                    if self.polish_hover_freq() {
-                        afc_changed = true;
-                        fi_used = self.tx_freq_idx;
-                        frame_start_t4 = TIMER4.tmr().read();
-                        (
-                            x_max_sig,
-                            y_max_sig,
-                            x_max_s,
-                            y_max_s,
-                            gap_overruns,
-                        ) = self.scan_xy_uniform(&x_coils, &mut x_sigs, &y_coils, &mut y_sigs);
-                    } else {
-                        frame_start_t4 = TIMER4.tmr().read();
-                    }
-                }
-            } else {
-                self.hover_polish_hits = 0;
-            }
-        } else if x_max_sig < HOVER_REARM_SIG || y_max_sig < HOVER_REARM_SIG {
-            self.hover_fringe_hits = self.hover_fringe_hits.saturating_add(1);
-            if self.hover_fringe_hits >= HOVER_REARM_HITS {
-                self.hover_polished = false;
-                self.hover_polish_hits = 0;
-                self.hover_fringe_hits = 0;
-            }
-        } else {
-            self.hover_fringe_hits = 0;
-        }
-
-        let scan_dur_ticks = t4_elapsed(frame_start_t4);
 
         if self.retrack_cooldown > 0 {
             self.retrack_cooldown -= 1;
         }
 
         if x_max_sig <= PEN_DETECT_DELTA || y_max_sig <= PEN_DETECT_DELTA {
-            if self.miss_hits == 1
-                && self.retrack_cooldown == 0
-                && self.retrack_weak_freq(y_max_sig)
-            {
-                self.miss_hits = 0;
-                let _ = usb::take_sof_tick();
-                if let Some(frame) = self.last_frame {
-                    return Some(frame);
-                }
-            }
+            // No valid position. Deliver the leave before any multi-ms
+            // frequency search. Coarse acquisition retains the full sweep.
+            self.weak_hits = 0;
             return self.handle_drop();
         } else if x_max_sig < WEAK_SIGNAL_DELTA || y_max_sig < WEAK_SIGNAL_DELTA {
+            self.recover_hits = 0;
             self.weak_hits = self.weak_hits.saturating_add(1);
-            if self.weak_hits >= WEAK_SIGNAL_HITS && self.retrack_cooldown == 0 {
-                multi_ms_event = true;
-                afc_changed |= self.retrack_weak_freq(y_max_sig);
-            }
         } else {
             self.weak_hits = 0;
             // If previously shifted away from hover resonance (e.g., hard press), snap back cleanly
@@ -1906,10 +1520,6 @@ impl Scanner {
                     self.recover_hits = 0;
                 } else if y_max_sig * 2 < self.retrack_peak_y {
                     self.recover_hits = self.recover_hits.saturating_add(1);
-                    if self.recover_hits >= HOVER_RECOVER_HITS && self.retrack_cooldown == 0 {
-                        multi_ms_event = true;
-                        afc_changed |= self.retrack_weak_freq(y_max_sig);
-                    }
                 } else {
                     self.recover_hits = 0;
                 }
@@ -1918,12 +1528,8 @@ impl Scanner {
             }
         }
 
-        let (Some((new_cx, raw_x)), Some((new_cy, raw_y))) = (
-            interp_coil_pos(&x_coils, &x_sigs, PEN_DETECT_DELTA),
-            interp_coil_pos(&y_coils, &y_sigs, PEN_DETECT_DELTA),
-        ) else {
-            return self.handle_drop();
-        };
+        let (new_cx, raw_x) = interpolate(x_coils, &x_sigs, xp.index);
+        let (new_cy, raw_y) = interpolate(y_coils, &y_sigs, yp.index);
 
         if (self.prev_peak_x != 0
             && x_max_sig < WEAK_JUMP_GUARD_SIG
@@ -1935,7 +1541,26 @@ impl Scanner {
             return self.handle_drop();
         }
 
-        // Smooth independent per-axis stock-style AGC targeting mid-rail `[400..620]` (`±1` step/frame).
+        let lin_x = crate::calibration::x(raw_x);
+        let lin_y = crate::calibration::y(raw_y);
+        let x_raw = finalize_coord(lin_x, X_ORIGIN_OFFSET, u32::from(MAX_X));
+        let y_raw = finalize_coord(lin_y, Y_ORIGIN_OFFSET, u32::from(MAX_Y));
+        if x_max_sig.min(y_max_sig) < WEAK_STEP_GUARD_SIG
+            && self.smooth_2d.jump(x_raw, y_raw, WEAK_STEP_GUARD_ACCEL)
+        {
+            return self.handle_drop();
+        }
+
+        // Re-track only on sustained usable weak measurements. Invalid data
+        // cannot force an AFC sweep, move the window or clear the miss counter.
+        if (self.weak_hits >= WEAK_SIGNAL_HITS || self.recover_hits >= HOVER_RECOVER_HITS)
+            && self.retrack_cooldown == 0
+        {
+            multi_ms_event = true;
+            afc_changed |= self.retrack_weak_freq(y_max_sig);
+        }
+
+        // Smooth independent per-axis stock-style AGC targeting mid-rail `[340..760]` (`±1` step/frame).
         if x_max_s > AGC_TARGET_HI {
             self.agc_x = (self.agc_x + 1).min(AGC_MAX_STEP);
         } else if x_max_s < AGC_TARGET_LO && self.agc_x > 0 {
@@ -1947,53 +1572,21 @@ impl Scanner {
             self.agc_y -= 1;
         }
 
-        let lin_x = linearize_axis(
-            raw_x,
-            &X_LIN_LUT,
-            XLUT_MIN,
-            XLUT_MAX_CLAMP,
-            XLUT_OUT_CLAMP,
-            XLUT_STEP,
-        );
-        let lin_y = linearize_axis(
-            raw_y,
-            &Y_LIN_LUT,
-            YLUT_MIN,
-            YLUT_MAX_CLAMP,
-            YLUT_OUT_CLAMP,
-            YLUT_STEP,
-        );
-
-        let x_raw = finalize_coord(lin_x, X_ORIGIN_OFFSET, u32::from(MAX_X));
-        let y_raw = finalize_coord(lin_y, Y_ORIGIN_OFFSET, u32::from(MAX_Y));
-        if self.smooth_2d.initialized
-            && (x_max_sig < WEAK_STEP_GUARD_SIG || y_max_sig < WEAK_STEP_GUARD_SIG)
-        {
-            let pred_x = self.smooth_2d.prev_rx + div_pow2_sym(self.smooth_2d.vx_q8, 8);
-            let pred_y = self.smooth_2d.prev_ry + div_pow2_sym(self.smooth_2d.vy_q8, 8);
-            if (i32::from(x_raw) - pred_x).abs() > WEAK_STEP_GUARD_ACCEL
-                || (i32::from(y_raw) - pred_y).abs() > WEAK_STEP_GUARD_ACCEL
-            {
-                return self.handle_drop();
-            }
-        }
-
-        // Only clear miss counter and commit TX/peak tracking once the frame passes all guards.
         self.miss_hits = 0;
         self.prev_peak_x = new_cx;
         self.prev_peak_y = new_cy;
         // Track peak center with gentle midpoint hysteresis (`~6%` of peak) so loops grazing `N.50`
         // never chatter the physical TX coil while all 4 coils needed by `s4` stay centered in window.
-        self.center_x = update_tx_center(self.center_x, &x_coils, &x_sigs, new_cx);
-        self.center_y = update_tx_center(self.center_y, &y_coils, &y_sigs, new_cy);
+        self.center_x = update_tx_center(self.center_x, x_coils, &x_sigs, new_cx);
+        self.center_y = update_tx_center(self.center_y, y_coils, &y_sigs, new_cy);
 
         let (x, y) = self.smooth_2d.filter(x_raw, y_raw);
 
-        #[cfg(feature = "diag-telemetry")]
-        let (tilt_x, tilt_y) = {
-            // Cursor-safe 12-slot rolling telemetry packed into `tilt_x`/`tilt_y` (strictly `0..=127`,
-            // keeping `bytes[10..11] == 0x00, 0x00`, `pressure = 0`, `status = 0xA0`).
-            let slot = self.diag_slot;
+        // Optional 12-slot rolling telemetry packed into `tilt_x`/`tilt_y` (strictly `0..=127`,
+        // keeping `bytes[10..11] == 0x00, 0x00`, `pressure = 0`, `status = 0xA0`).
+        let slot = self.diag_slot;
+        let mode = usb::trace_mode();
+        let diag = if mode == 1 {
             self.diag_overrun_acc = self.diag_overrun_acc.saturating_add(gap_overruns);
             if slot == 0 {
                 let sigs = if self.diag_is_y { &y_sigs } else { &x_sigs };
@@ -2024,20 +1617,27 @@ impl Scanner {
                 | (u8::from(afc_changed) << 5)
                 | (u8::from(gap_overruns > 0) << 6);
             let tilt_y_u8 = self.diag_snap[usize::from(slot)] & 0x7F;
-            if slot >= 11 {
-                self.diag_slot = 0;
-                self.diag_is_y = !self.diag_is_y;
-            } else {
-                self.diag_slot = slot + 1;
-            }
-            (tilt_x_u8 as i8, tilt_y_u8 as i8)
+            (tilt_x_u8, tilt_y_u8)
+        } else {
+            (0, 0)
         };
-        #[cfg(not(feature = "diag-telemetry"))]
-        let (tilt_x, tilt_y) = {
-            let _ = (fi_used, agc_x_used, agc_y_used, afc_changed, gap_overruns, scan_dur_ticks);
-            (0i8, 0i8)
-        };
+        if slot >= 11 {
+            self.diag_slot = 0;
+            self.diag_is_y = !self.diag_is_y;
+        } else {
+            self.diag_slot = slot + 1;
+        }
 
+        // Default reports contain zero tilt. A time-limited, explicit host
+        // request can enable the original coil telemetry or paired XY traces.
+        let (tilt_x, tilt_y) = crate::trace::encode(
+            mode,
+            diag,
+            slot,
+            (x_raw, y_raw),
+            (x, y),
+            self.last_frame.map_or((x, y), |prev| (prev.x, prev.y)),
+        );
         let frame = PenFrame {
             x,
             y,
@@ -2050,6 +1650,7 @@ impl Scanner {
             // Re-lock immediately to the next fresh SOF edge after a multi-ms polish/retrack sweep.
             let _ = usb::take_sof_tick();
         }
+        self.last_trace_mode = mode;
         self.last_frame = Some(frame);
         Some(frame)
     }

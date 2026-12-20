@@ -1,20 +1,19 @@
 [package]
 name = "mini7-fw"
-version = "0.2.8"
+version = "0.1.0"
 edition = "2024"
-description = "Open-source #![no_std] 1000 Hz Rust firmware for XP-Pen Deco Mini 7 v01 Rev C (PIC32MX230F128H / IC-901)"
+description = "Open-source #![no_std] Rust firmware for XP-Pen Deco Mini 7 (PIC32MX230F128H)"
 license = "MIT OR Apache-2.0"
-keywords = ["embedded", "mips", "pic32", "usb-hid", "tablet"]
-categories = ["embedded", "no-std", "hardware-support"]
-
-[features]
-default = []
-# Pack 12-slot rolling RF/ADC/AFC/AGC diagnostics into tilt_x/tilt_y (0..=127) for CSV log forensics.
-diag-telemetry = []
 
 [[bin]]
 name = "mini7-fw"
 path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "mini7-m0-alive"
+path = "src/bin/m0_alive.rs"
 test = false
 bench = false
 
